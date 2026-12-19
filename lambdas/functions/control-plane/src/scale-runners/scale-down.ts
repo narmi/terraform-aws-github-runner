@@ -178,9 +178,19 @@ async function deleteGitHubRunner(
 // So a runner is drained first: its custom labels are removed, so GitHub stops
 // routing jobs to it. After a short wait, any job handed to it just before the
 // drain has been acquired and shows as busy. Only a runner that is still idle
-// is then deleted. One that picked up a job gets its labels back and is left
+// is then removed. One that picked up a job gets its labels back and is left
 // to finish. Runners are handled in batches so the wait is paid once per
 // batch, not once per runner.
+//
+// The wait is 7 seconds. Across 5,128 banking jobs on 2026-12-14..18, a runner
+// started a job at most 6 seconds after GitHub assigned it, 4 seconds or less
+// for 99.9% of them.
+//
+// A runner that is still idle is terminated before its GitHub registration is
+// deleted. It has no labels, so no job can reach it in between, and the
+// instance stops without waiting behind the throttled delete calls. If the
+// delete then fails, GitHub is left with an offline runner without labels,
+// which it removes on its own after 14 days.
 //
 // Read-only labels (self-hosted, OS, architecture) cannot be removed, so a
 // runner that keeps them can still be handed a job that asks only for those.
@@ -191,9 +201,10 @@ async function deleteGitHubRunner(
 // not be restored, or the invocation ran out of time mid-batch) gets no jobs.
 // It is never kept as idle capacity, so the next run removes it.
 const DRAIN_BATCH_SIZE = 25;
-const DEFAULT_DRAIN_SECONDS = 10;
+const DEFAULT_DRAIN_SECONDS = 7;
 // @octokit/plugin-throttling spaces write calls at least a second apart, and
 // each GitHub registration costs two writes: the label removal and the delete.
+// The delete comes after the instance is terminated, but still has to fit.
 const WRITE_SPACING_MS = 1_000;
 // Headroom per batch for busy reads, termination and API latency.
 const DRAIN_BATCH_RESERVE_MS = 15_000;
@@ -346,7 +357,7 @@ async function restoreAllLabels(client: Octokit, ec2runner: RunnerInfo, ghRunner
 async function removeDrainedRunner(candidate: RemovalCandidate): Promise<void> {
   const { ec2Runner: ec2runner, ghRunners } = candidate;
   let githubInstallationClient: Octokit | undefined;
-  let deregistered = false;
+  let terminated = false;
   try {
     githubInstallationClient = await getOrCreateOctokit(ec2runner);
 
@@ -358,33 +369,32 @@ async function removeDrainedRunner(candidate: RemovalCandidate): Promise<void> {
       return;
     }
 
+    // Drained and still idle: nothing can reach it, so stop paying for it now.
+    await terminateRunner(ec2runner.instanceId);
+    terminated = true;
+
     const results = await Promise.all(
       ghRunners.map((ghRunner) => deleteGitHubRunner(githubInstallationClient as Octokit, ec2runner, ghRunner.id)),
     );
-
-    const allSucceeded = results.every((r) => r.success);
     const failedRunners = results.filter((r) => !r.success);
 
-    if (allSucceeded) {
-      deregistered = true;
-      await terminateRunner(ec2runner.instanceId);
+    if (failedRunners.length === 0) {
       logger.info(`AWS runner instance '${ec2runner.instanceId}' is terminated and GitHub runner is de-registered.`);
     } else {
-      // Only terminate EC2 if we successfully de-registered from GitHub
-      // Otherwise, leave the instance running so the next scale-down cycle can retry
-      logger.error(
-        `Failed to de-register ${failedRunners.length} GitHub runner(s) for instance '${ec2runner.instanceId}'. ` +
-          `Instance will NOT be terminated to allow retry on next scale-down cycle. ` +
-          `Failed runner IDs: ${failedRunners.map((r) => r.ghRunnerId).join(', ')}`,
+      // The instance is gone and the registration has no labels, so no job can
+      // be routed to it. GitHub removes offline runners after 14 days.
+      logger.warn(
+        `AWS runner instance '${ec2runner.instanceId}' is terminated, but ${failedRunners.length} GitHub runner(s) ` +
+          `could not be de-registered and stay offline without labels until GitHub removes them. ` +
+          `Runner IDs: ${failedRunners.map((r) => r.ghRunnerId).join(', ')}`,
       );
-      await restoreAllLabels(githubInstallationClient, ec2runner, ghRunners);
     }
   } catch (e) {
     logger.error(
-      `Runner '${ec2runner.instanceId}' cannot be de-registered. Error: ${e instanceof Error ? e.message : String(e)}`,
+      `Runner '${ec2runner.instanceId}' cannot be removed. Error: ${e instanceof Error ? e.message : String(e)}`,
       { error: e },
     );
-    if (githubInstallationClient && !deregistered) {
+    if (githubInstallationClient && !terminated) {
       await restoreAllLabels(githubInstallationClient, ec2runner, ghRunners);
     }
   }
@@ -474,6 +484,10 @@ async function evaluateAndRemoveRunners(
           if (idleCounter > 0 && !isDrained(ghRunnersFiltered)) {
             idleCounter--;
             logger.info(`Runner '${ec2Runner.instanceId}' will be kept idle.`);
+          } else if (ghRunnersFiltered.some((runner: { busy?: boolean }) => runner.busy)) {
+            // [narmi] Busy when the runners were listed: skip it without another
+            // API call. The next scale-down run looks at it again.
+            logger.info(`Runner '${ec2Runner.instanceId}' is busy, skipping removal this run.`);
           } else {
             logger.info(`Runner '${ec2Runner.instanceId}' will be removed if not busy.`);
             removalCandidates.push({

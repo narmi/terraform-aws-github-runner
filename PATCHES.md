@@ -44,9 +44,15 @@ Deployment repos must pin an immutable `?ref=<tag>-narmi.N`, never a branch.
 - **Files:** `lambdas/functions/control-plane/src/scale-runners/scale-down.ts` (+ tests)
 - **Change:** a runner picked for removal has its custom labels removed first,
   so GitHub stops routing jobs to it. After `SCALE_DOWN_DRAIN_SECONDS`
-  (default 10s, once per batch of 25 runners) its busy state is read again. It
-  is deleted and terminated only if still idle; if it picked up a job, or the
-  removal is aborted, its labels are restored. A runner GitHub lists with no
+  (default 7s, once per batch of 25 runners) its busy state is read again. If
+  it is still idle, the instance is terminated and then its GitHub
+  registration is deleted; if it picked up a job, or the removal is aborted
+  before termination, its labels are restored. Terminating first stops the
+  instance without waiting behind the throttled delete calls; if a delete
+  then fails, GitHub keeps an offline runner without labels, which no job can
+  match and GitHub removes after 14 days. Runners the runner list already
+  shows as busy are skipped without another read and looked at again on the
+  next run. A runner GitHub lists with no
   labels (drained, restore failed) is never kept as `idle_config` capacity, so
   the next run removes it. A runner already gone from GitHub (404 on delete)
   counts as de-registered. `scaleDown` takes the Lambda's remaining time, and
@@ -56,10 +62,20 @@ Deployment repos must pin an immutable `?ref=<tag>-narmi.N`, never a branch.
   upstream's 60s default defers runners to the next run instead of stranding
   them. If any label removal for an instance fails, its labels are restored
   and it is skipped.
+- **Wait:** 7s comes from 5,128 banking jobs on 2026-12-14..18: a runner
+  started its job at most 6s after GitHub assigned it, 4s or less for 99.9%.
+- **Safety trade-off:** upstream deleted the registration first, and GitHub
+  refuses to delete a runner that is running a job, so a runner that picked one
+  up after the busy check survived. With termination first, the busy re-read
+  just before termination is the guard: a job could only be lost if it was
+  assigned before the labels came off, the runner took more than 7s to pick it
+  up, and it landed in the moment between the re-read and the terminate call.
 - **Cost:** each removed runner costs one more write (label removal) and one
   more read. Writes are serialized at 1/s, so clearing 140 idle runners takes
   about 6 minutes instead of about 2.5; with our 540s timeout and a 5-minute
-  schedule, a burst spans two runs.
+  schedule, a burst spans two runs. Modelled on the 2026-12-18 peak hour, a
+  reaped runner lives about 36s longer than upstream (53s with a 10s wait and
+  the delete before termination), roughly $6–10 a weekday across Narmi's pools.
 - **Serialized:** `modules/runners/scale-down.tf` sets
   `reserved_concurrent_executions = 1` on the scale-down Lambda. Overlapping
   runs could drain the same runner, and one could restore its labels while
@@ -77,7 +93,8 @@ Deployment repos must pin an immutable `?ref=<tag>-narmi.N`, never a branch.
   it still reads idle, the delete wins, and GitHub fails the job with "The job
   was not acquired by Runner of type self-hosted even after multiple
   attempts". Seen on 2026-12-18 when scale-down reaped ~140 idle Spot runners
-  in two minutes after a burst (INF-1746).
+  in two minutes after a burst (INF-1746). Across 2026-12-14..18 at least 96
+  banking Linux jobs failed this way, in 85 workflow runs.
 - **Deploy note:** this is a Lambda patch, so deployments cannot use the
   upstream release zips. `runners.zip` is built from this tag and mirrored with
   the other four upstream zips (see the deployment repo's

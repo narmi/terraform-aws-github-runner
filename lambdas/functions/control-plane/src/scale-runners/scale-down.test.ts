@@ -455,9 +455,9 @@ describe('Scale down runners', () => {
           checkTerminated(runners);
         });
 
-        it('Should restore the labels when de-registration fails.', async () => {
+        it('Should keep the instance terminated when de-registration fails afterwards.', async () => {
           const runners = [
-            createRunnerTestData('idle-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, false),
+            createRunnerTestData('idle-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, true),
           ];
           mockGitHubRunnersWithLabels(runners, ['linux-x64-spot']);
           mockAwsRunners(runners);
@@ -465,9 +465,59 @@ describe('Scale down runners', () => {
 
           await scaleDown();
 
+          checkTerminated(runners);
+          expect(setLabels()).not.toHaveBeenCalled();
+        });
+
+        it('Should terminate the instance before de-registering it.', async () => {
+          const runners = [
+            createRunnerTestData('idle-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, true),
+          ];
+          mockGitHubRunners(runners);
+          mockAwsRunners(runners);
+
+          await scaleDown();
+
+          expect(vi.mocked(terminateRunner).mock.invocationCallOrder[0]).toBeLessThan(
+            deleteRunner().mock.invocationCallOrder[0],
+          );
+          checkTerminated(runners);
+        });
+
+        it('Should restore the labels and not de-register when termination fails.', async () => {
+          const runners = [
+            createRunnerTestData('idle-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, false),
+          ];
+          mockGitHubRunnersWithLabels(runners, ['linux-x64-spot']);
+          mockAwsRunners(runners);
+          vi.mocked(terminateRunner).mockRejectedValueOnce(new Error('EC2 unavailable'));
+
+          await scaleDown();
+
+          expect(deleteRunner()).not.toHaveBeenCalled();
           expect(setLabels()).toHaveBeenCalledWith(
             expect.objectContaining({ runner_id: runners[0].instanceId, labels: ['linux-x64-spot'] }),
           );
+        });
+
+        it('Should skip a runner the runner list shows as busy without reading it again.', async () => {
+          const runners = [
+            createRunnerTestData('idle-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, false),
+          ];
+          mockOctokit.paginate.mockResolvedValue([
+            {
+              id: runners[0].instanceId,
+              name: runners[0].instanceId,
+              busy: true,
+              labels: [{ name: 'linux-x64-spot', type: 'custom' }],
+            },
+          ]);
+          mockAwsRunners(runners);
+
+          await scaleDown();
+
+          expect(getRunner()).not.toHaveBeenCalled();
+          expect(removeLabels()).not.toHaveBeenCalled();
           checkNonTerminated(runners);
         });
 
@@ -556,7 +606,7 @@ describe('Scale down runners', () => {
           vi.useFakeTimers({ toFake: ['setTimeout'] });
           try {
             const done = scaleDown();
-            await vi.advanceTimersByTimeAsync(9_000);
+            await vi.advanceTimersByTimeAsync(6_000);
             expect(removeLabels()).toHaveBeenCalled();
             expect(terminateRunner).not.toHaveBeenCalled();
             await vi.advanceTimersByTimeAsync(1_000);
@@ -568,7 +618,9 @@ describe('Scale down runners', () => {
         });
       });
 
-      it(`Should not terminate a runner that became busy just before deregister runner.`, async () => {
+      // [narmi] The runner is drained and read idle right before termination, so a
+      // failed de-registration no longer keeps the instance: it is terminated first.
+      it(`Should terminate a drained runner even if de-registration then fails.`, async () => {
         // setup
         const runners = [
           createRunnerTestData(
@@ -577,7 +629,7 @@ describe('Scale down runners', () => {
             MINIMUM_TIME_RUNNING_IN_MINUTES + 1,
             true,
             false,
-            false,
+            true,
           ),
         ];
 
@@ -854,9 +906,10 @@ describe('Scale down runners', () => {
         });
       });
 
-      it(`Should not terminate instance in case de-register fails.`, async () => {
+      // [narmi] Terminated before de-registration; see the drain tests.
+      it(`Should terminate instance even if de-register fails.`, async () => {
         // setup
-        const runners = [createRunnerTestData('idle-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, false)];
+        const runners = [createRunnerTestData('idle-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, true)];
 
         mockOctokit.actions.deleteSelfHostedRunnerFromOrg.mockImplementation(() => {
           return { status: 500 };
@@ -894,8 +947,9 @@ describe('Scale down runners', () => {
         await expect(scaleDown()).resolves.not.toThrow();
       });
 
-      it(`Should not terminate instance when de-registration throws an error.`, async () => {
-        // setup - runner should NOT be terminated because de-registration fails
+      // [narmi] Terminated before de-registration; see the drain tests.
+      it(`Should terminate instance even when de-registration throws an error.`, async () => {
+        // setup - the instance is terminated before de-registration is attempted
         const runners = [createRunnerTestData('idle-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, false)];
 
         const error502 = new RequestError('Server Error', 502, {
@@ -919,8 +973,8 @@ describe('Scale down runners', () => {
         // act
         await expect(scaleDown()).resolves.not.toThrow();
 
-        // assert - should NOT terminate since de-registration failed
-        expect(terminateRunner).not.toHaveBeenCalled();
+        // assert - terminated, and de-registration was attempted after it
+        expect(terminateRunner).toHaveBeenCalledWith(runners[0].instanceId);
       });
 
       const evictionStrategies = ['oldest_first', 'newest_first'];
