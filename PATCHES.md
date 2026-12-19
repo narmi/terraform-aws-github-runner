@@ -39,6 +39,31 @@ Deployment repos must pin an immutable `?ref=<tag>-narmi.N`, never a branch.
   from the deployment repo instead.
 - **Upstream PR:** none filed yet.
 
+### 2. Scale-down drains a runner before deleting it
+
+- **Files:** `lambdas/functions/control-plane/src/scale-runners/scale-down.ts` (+ tests)
+- **Change:** a runner picked for removal has its custom labels removed first,
+  so GitHub stops routing jobs to it. After `SCALE_DOWN_DRAIN_SECONDS`
+  (default 10s, once per batch of 25 runners) its busy state is read again. It
+  is deleted and terminated only if still idle; if it picked up a job, its
+  labels are restored and it is left to finish.
+- **Why:** upstream reads `busy`, then deletes at once. GitHub can hand a
+  queued job to an idle runner in between; the runner has not acquired it, so
+  it still reads idle, the delete wins, and GitHub fails the job with "The job
+  was not acquired by Runner of type self-hosted even after multiple
+  attempts". Seen on 2026-12-18 when scale-down reaped ~140 idle Spot runners
+  in two minutes after a burst (INF-1746).
+- **Deploy note:** this is a Lambda patch, so deployments cannot use the
+  upstream release zips. `runners.zip` is built from this tag and mirrored with
+  the other four upstream zips (see the deployment repo's
+  `upload-lambdas-to-s3.sh`).
+- **Externalizable?** No. It changes Lambda code.
+- **Removal criteria:** remove if upstream drains runners (or otherwise closes
+  the assign-before-delete window) before de-registering them. Upstream's
+  `scale_down_idle_confirmation_seconds` (v8, #5397) does not: it confirms
+  idleness across two readings but still deletes straight after the last one.
+- **Upstream PR:** none filed yet.
+
 ## Explicitly NOT carried (dropped during migration)
 
 These existed in the previous hard-fork and were intentionally dropped; the
