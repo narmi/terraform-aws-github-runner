@@ -22,6 +22,12 @@ resource "aws_lambda_function" "scale_down" {
   tags              = merge(local.tags, var.lambda_tags)
   memory_size       = var.lambda_scale_down_memory_size
   architectures     = [var.lambda_architecture]
+  # [narmi] One scale-down at a time. Overlapping runs could drain the same
+  # runner, and one could restore its labels (after a failed delete) while the
+  # other deletes it, reopening the assign-before-delete race the drain closes.
+  # A scheduled run that arrives while one is in progress is throttled and
+  # retried by Lambda's async queue until it can run or its event age expires.
+  reserved_concurrent_executions = 1
 
   environment {
     variables = {

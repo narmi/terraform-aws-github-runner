@@ -60,6 +60,13 @@ Deployment repos must pin an immutable `?ref=<tag>-narmi.N`, never a branch.
   more read. Writes are serialized at 1/s, so clearing 140 idle runners takes
   about 6 minutes instead of about 2.5; with our 540s timeout and a 5-minute
   schedule, a burst spans two runs.
+- **Serialized:** `modules/runners/scale-down.tf` sets
+  `reserved_concurrent_executions = 1` on the scale-down Lambda. Overlapping
+  runs could drain the same runner, and one could restore its labels while
+  the other deletes it. A scheduled run that arrives during another is
+  throttled and retried by Lambda's async queue; deployments with a timeout
+  longer than the schedule should cap `maximum_event_age_in_seconds` so stale
+  runs are dropped.
 - **Limit:** read-only labels (`self-hosted`, OS, architecture) can't be
   removed, so the race stays open for jobs that ask only for those. It is
   closed only for runners registered with `runner_disable_default_labels = true`,
