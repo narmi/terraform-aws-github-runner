@@ -49,10 +49,17 @@ Deployment repos must pin an immutable `?ref=<tag>-narmi.N`, never a branch.
   removal is aborted, its labels are restored. A runner GitHub lists with no
   labels (drained, restore failed) is never kept as `idle_config` capacity, so
   the next run removes it. A runner already gone from GitHub (404 on delete)
-  counts as de-registered. No new batch starts when the invocation has less
-  than the drain wait + 20s left (`scaleDown` takes the Lambda's remaining
-  time), so a short timeout such as upstream's 60s default defers runners to
-  the next run instead of stranding them.
+  counts as de-registered. `scaleDown` takes the Lambda's remaining time, and
+  each batch holds only the runners whose throttled writes (two per GitHub
+  registration, at least 1s apart under `@octokit/plugin-throttling`), plus
+  the drain wait and 15s of headroom, fit in it. A short timeout such as
+  upstream's 60s default defers runners to the next run instead of stranding
+  them. If any label removal for an instance fails, its labels are restored
+  and it is skipped.
+- **Cost:** each removed runner costs one more write (label removal) and one
+  more read. Writes are serialized at 1/s, so clearing 140 idle runners takes
+  about 6 minutes instead of about 2.5; with our 540s timeout and a 5-minute
+  schedule, a burst spans two runs.
 - **Limit:** read-only labels (`self-hosted`, OS, architecture) can't be
   removed, so the race stays open for jobs that ask only for those. It is
   closed only for runners registered with `runner_disable_default_labels = true`,

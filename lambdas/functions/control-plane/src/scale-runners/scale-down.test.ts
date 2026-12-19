@@ -499,6 +499,53 @@ describe('Scale down runners', () => {
           checkNonTerminated(runners);
         });
 
+        it('Should only start as many runners as fit in the remaining time.', async () => {
+          const runners = [
+            createRunnerTestData('idle-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, false),
+            createRunnerTestData('idle-2', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 2, true, false, false),
+          ];
+          mockGitHubRunners(runners);
+          mockAwsRunners(runners);
+          // Two writes (1s apart) + 15s headroom fit one runner, not two; then time runs out.
+          const remaining = vi.fn().mockReturnValueOnce(17_000).mockReturnValue(0);
+
+          await scaleDown(remaining);
+
+          expect(removeLabels()).toHaveBeenCalledTimes(1);
+          expect(terminateRunner).toHaveBeenCalledTimes(1);
+        });
+
+        it('Should restore labels when only some registrations of an instance drain.', async () => {
+          const runners = [
+            createRunnerTestData('two-regs', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, false),
+          ];
+          const instanceId = runners[0].instanceId;
+          mockOctokit.paginate.mockResolvedValue(
+            ['a', 'b'].map((prefix) => ({
+              id: `${prefix}-${instanceId}`,
+              name: `${prefix}-${instanceId}`,
+              labels: [{ name: 'linux-x64-spot', type: 'custom' }],
+            })),
+          );
+          mockAwsRunners(runners);
+          removeLabels().mockImplementation(async ({ runner_id }) => {
+            if (String(runner_id).startsWith('a-')) {
+              throw new RequestError('Server Error', 502, {
+                request: { method: 'DELETE', url: 'https://api.github.com/test', headers: {} },
+              });
+            }
+            return { status: 200 };
+          });
+
+          await scaleDown();
+
+          expect(setLabels()).toHaveBeenCalledWith(
+            expect.objectContaining({ runner_id: `b-${instanceId}`, labels: ['linux-x64-spot'] }),
+          );
+          expect(deleteRunner()).not.toHaveBeenCalled();
+          checkNonTerminated(runners);
+        });
+
         it('Should wait the drain period before removing drained runners.', async () => {
           delete process.env.SCALE_DOWN_DRAIN_SECONDS;
           const runners = [

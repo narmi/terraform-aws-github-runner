@@ -192,9 +192,11 @@ async function deleteGitHubRunner(
 // It is never kept as idle capacity, so the next run removes it.
 const DRAIN_BATCH_SIZE = 25;
 const DEFAULT_DRAIN_SECONDS = 10;
-// Time a batch needs on top of the drain wait: busy reads, label calls,
-// de-registration and termination for up to DRAIN_BATCH_SIZE runners.
-const DRAIN_BATCH_RESERVE_MS = 20_000;
+// @octokit/plugin-throttling spaces write calls at least a second apart, and
+// each GitHub registration costs two writes: the label removal and the delete.
+const WRITE_SPACING_MS = 1_000;
+// Headroom per batch for busy reads, termination and API latency.
+const DRAIN_BATCH_RESERVE_MS = 15_000;
 
 let getRemainingTimeInMillis: (() => number) | undefined;
 
@@ -312,7 +314,20 @@ async function drainRunner(candidate: RemovalCandidate): Promise<RemovalCandidat
           `a job asking only for those can still reach it while it drains. Set runner_disable_default_labels to avoid this.`,
       );
     }
-    await Promise.all(ghRunners.map((ghRunner) => removeGitHubRunnerLabels(client, ec2Runner, ghRunner.id)));
+    // Let every call settle: one can fail after another has already removed labels.
+    const drains = await Promise.allSettled(
+      ghRunners.map((ghRunner) => removeGitHubRunnerLabels(client, ec2Runner, ghRunner.id)),
+    );
+    const failed = drains.filter((result): result is PromiseRejectedResult => result.status === 'rejected');
+    if (failed.length > 0) {
+      logger.error(
+        `Runner '${ec2Runner.instanceId}' cannot be drained; restoring its labels. ` +
+          `Error: ${failed[0].reason instanceof Error ? failed[0].reason.message : String(failed[0].reason)}`,
+        { error: failed[0].reason },
+      );
+      await restoreAllLabels(client, ec2Runner, ghRunners);
+      return null;
+    }
     logger.info(`Runner '${ec2Runner.instanceId}' drained: custom labels removed.`);
     return candidate;
   } catch (e) {
@@ -375,27 +390,50 @@ async function removeDrainedRunner(candidate: RemovalCandidate): Promise<void> {
   }
 }
 
+// How many candidates from `start` fit in the remaining invocation time, at
+// most DRAIN_BATCH_SIZE. Without a time source (tests, local runs), a full batch.
+function batchEnd(candidates: RemovalCandidate[], start: number, waitMs: number): number {
+  const limit = Math.min(start + DRAIN_BATCH_SIZE, candidates.length);
+  const remainingMs = getRemainingTimeInMillis?.();
+  if (remainingMs === undefined) {
+    return limit;
+  }
+  let end = start;
+  let writes = 0;
+  while (end < limit) {
+    const nextWrites = writes + 2 * candidates[end].ghRunners.length;
+    if (nextWrites * WRITE_SPACING_MS + waitMs + DRAIN_BATCH_RESERVE_MS > remainingMs) {
+      break;
+    }
+    writes = nextWrites;
+    end++;
+  }
+  return end;
+}
+
 async function removeRunners(candidates: RemovalCandidate[]): Promise<void> {
-  const waitSeconds = drainWaitSeconds();
-  for (let i = 0; i < candidates.length; i += DRAIN_BATCH_SIZE) {
-    const remainingMs = getRemainingTimeInMillis?.();
-    if (remainingMs !== undefined && remainingMs < waitSeconds * 1000 + DRAIN_BATCH_RESERVE_MS) {
+  const waitMs = drainWaitSeconds() * 1000;
+  let start = 0;
+  while (start < candidates.length) {
+    const end = batchEnd(candidates, start, waitMs);
+    if (end === start) {
       logger.warn(
-        `Leaving ${candidates.length - i} runner(s) for the next scale-down run: ` +
-          `${Math.round(remainingMs / 1000)}s of invocation time left.`,
+        `Leaving ${candidates.length - start} runner(s) for the next scale-down run: ` +
+          `${Math.round((getRemainingTimeInMillis?.() ?? 0) / 1000)}s of invocation time left.`,
       );
       return;
     }
-    const batch = candidates.slice(i, i + DRAIN_BATCH_SIZE);
+    const batch = candidates.slice(start, end);
+    start = end;
     const drained = (await Promise.all(batch.map(drainRunner))).filter(
       (candidate): candidate is RemovalCandidate => candidate !== null,
     );
     if (drained.length === 0) {
       continue;
     }
-    if (waitSeconds > 0) {
-      logger.info(`Waiting ${waitSeconds}s for ${drained.length} drained runner(s) before removal.`);
-      await sleep(waitSeconds * 1000);
+    if (waitMs > 0) {
+      logger.info(`Waiting ${waitMs / 1000}s for ${drained.length} drained runner(s) before removal.`);
+      await sleep(waitMs);
     }
     await Promise.all(drained.map(removeDrainedRunner));
   }
