@@ -152,6 +152,11 @@ async function deleteGitHubRunner(
     }
     return { ghRunnerId, status: response.status, success: response.status === 204 };
   } catch (error) {
+    // [narmi] Already gone from GitHub: it can't take a job, so it is safe to terminate.
+    if (error instanceof RequestError && error.status === 404) {
+      logger.info(`GitHub runner ${ghRunnerId} for instance '${ec2runner.instanceId}' is already de-registered.`);
+      return { ghRunnerId, status: 404, success: true };
+    }
     logger.error(
       `Failed to de-register GitHub runner ${ghRunnerId} for instance '${ec2runner.instanceId}'. ` +
         `Error: ${error instanceof Error ? error.message : String(error)}`,
@@ -176,12 +181,27 @@ async function deleteGitHubRunner(
 // is then deleted. One that picked up a job gets its labels back and is left
 // to finish. Runners are handled in batches so the wait is paid once per
 // batch, not once per runner.
+//
+// Read-only labels (self-hosted, OS, architecture) cannot be removed, so a
+// runner that keeps them can still be handed a job that asks only for those.
+// The drain closes the race only for runners registered with
+// runner_disable_default_labels = true.
+//
+// A runner left without labels (its removal was aborted and the labels could
+// not be restored, or the invocation ran out of time mid-batch) gets no jobs.
+// It is never kept as idle capacity, so the next run removes it.
 const DRAIN_BATCH_SIZE = 25;
 const DEFAULT_DRAIN_SECONDS = 10;
+// Time a batch needs on top of the drain wait: busy reads, label calls,
+// de-registration and termination for up to DRAIN_BATCH_SIZE runners.
+const DRAIN_BATCH_RESERVE_MS = 20_000;
+
+let getRemainingTimeInMillis: (() => number) | undefined;
 
 interface GhRunnerRef {
   id: number;
   customLabels: string[];
+  readOnlyLabels: string[];
 }
 
 interface RemovalCandidate {
@@ -198,8 +218,15 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function customLabelsOf(runner: { labels?: { name: string; type?: string }[] }): string[] {
-  return (runner.labels ?? []).filter((label) => label.type === 'custom').map((label) => label.name);
+type LabelledRunner = { labels?: { name: string; type?: string }[] };
+
+function labelsOf(runner: LabelledRunner, type: 'custom' | 'read-only'): string[] {
+  return (runner.labels ?? []).filter((label) => label.type === type).map((label) => label.name);
+}
+
+// A runner GitHub lists with no labels at all was drained: no job can reach it.
+function isDrained(ghRunners: LabelledRunner[]): boolean {
+  return ghRunners.every((runner) => Array.isArray(runner.labels) && runner.labels.length === 0);
 }
 
 async function removeGitHubRunnerLabels(client: Octokit, ec2runner: RunnerInfo, ghRunnerId: number): Promise<void> {
@@ -278,6 +305,13 @@ async function drainRunner(candidate: RemovalCandidate): Promise<RemovalCandidat
       return null;
     }
 
+    const readOnlyLabels = [...new Set(ghRunners.flatMap((ghRunner) => ghRunner.readOnlyLabels))];
+    if (readOnlyLabels.length > 0) {
+      logger.warn(
+        `Runner '${ec2Runner.instanceId}' keeps read-only labels (${readOnlyLabels.join(', ')}) that cannot be removed; ` +
+          `a job asking only for those can still reach it while it drains. Set runner_disable_default_labels to avoid this.`,
+      );
+    }
     await Promise.all(ghRunners.map((ghRunner) => removeGitHubRunnerLabels(client, ec2Runner, ghRunner.id)));
     logger.info(`Runner '${ec2Runner.instanceId}' drained: custom labels removed.`);
     return candidate;
@@ -290,29 +324,34 @@ async function drainRunner(candidate: RemovalCandidate): Promise<RemovalCandidat
   }
 }
 
+async function restoreAllLabels(client: Octokit, ec2runner: RunnerInfo, ghRunners: GhRunnerRef[]): Promise<void> {
+  await Promise.all(ghRunners.map((ghRunner) => restoreGitHubRunnerLabels(client, ec2runner, ghRunner)));
+}
+
 async function removeDrainedRunner(candidate: RemovalCandidate): Promise<void> {
   const { ec2Runner: ec2runner, ghRunners } = candidate;
+  let githubInstallationClient: Octokit | undefined;
+  let deregistered = false;
   try {
-    const githubInstallationClient = await getOrCreateOctokit(ec2runner);
+    githubInstallationClient = await getOrCreateOctokit(ec2runner);
 
     if (await anyGitHubRunnerBusy(githubInstallationClient, ec2runner, ghRunners)) {
       logger.info(
         `Runner '${ec2runner.instanceId}' picked up a job while draining; restoring its labels and leaving it to finish.`,
       );
-      await Promise.all(
-        ghRunners.map((ghRunner) => restoreGitHubRunnerLabels(githubInstallationClient, ec2runner, ghRunner)),
-      );
+      await restoreAllLabels(githubInstallationClient, ec2runner, ghRunners);
       return;
     }
 
     const results = await Promise.all(
-      ghRunners.map((ghRunner) => deleteGitHubRunner(githubInstallationClient, ec2runner, ghRunner.id)),
+      ghRunners.map((ghRunner) => deleteGitHubRunner(githubInstallationClient as Octokit, ec2runner, ghRunner.id)),
     );
 
     const allSucceeded = results.every((r) => r.success);
     const failedRunners = results.filter((r) => !r.success);
 
     if (allSucceeded) {
+      deregistered = true;
       await terminateRunner(ec2runner.instanceId);
       logger.info(`AWS runner instance '${ec2runner.instanceId}' is terminated and GitHub runner is de-registered.`);
     } else {
@@ -323,17 +362,30 @@ async function removeDrainedRunner(candidate: RemovalCandidate): Promise<void> {
           `Instance will NOT be terminated to allow retry on next scale-down cycle. ` +
           `Failed runner IDs: ${failedRunners.map((r) => r.ghRunnerId).join(', ')}`,
       );
+      await restoreAllLabels(githubInstallationClient, ec2runner, ghRunners);
     }
   } catch (e) {
     logger.error(
       `Runner '${ec2runner.instanceId}' cannot be de-registered. Error: ${e instanceof Error ? e.message : String(e)}`,
       { error: e },
     );
+    if (githubInstallationClient && !deregistered) {
+      await restoreAllLabels(githubInstallationClient, ec2runner, ghRunners);
+    }
   }
 }
 
 async function removeRunners(candidates: RemovalCandidate[]): Promise<void> {
+  const waitSeconds = drainWaitSeconds();
   for (let i = 0; i < candidates.length; i += DRAIN_BATCH_SIZE) {
+    const remainingMs = getRemainingTimeInMillis?.();
+    if (remainingMs !== undefined && remainingMs < waitSeconds * 1000 + DRAIN_BATCH_RESERVE_MS) {
+      logger.warn(
+        `Leaving ${candidates.length - i} runner(s) for the next scale-down run: ` +
+          `${Math.round(remainingMs / 1000)}s of invocation time left.`,
+      );
+      return;
+    }
     const batch = candidates.slice(i, i + DRAIN_BATCH_SIZE);
     const drained = (await Promise.all(batch.map(drainRunner))).filter(
       (candidate): candidate is RemovalCandidate => candidate !== null,
@@ -341,7 +393,6 @@ async function removeRunners(candidates: RemovalCandidate[]): Promise<void> {
     if (drained.length === 0) {
       continue;
     }
-    const waitSeconds = drainWaitSeconds();
     if (waitSeconds > 0) {
       logger.info(`Waiting ${waitSeconds}s for ${drained.length} drained runner(s) before removal.`);
       await sleep(waitSeconds * 1000);
@@ -382,14 +433,18 @@ async function evaluateAndRemoveRunners(
       );
       if (ghRunnersFiltered.length) {
         if (runnerMinimumTimeExceeded(ec2Runner)) {
-          if (idleCounter > 0) {
+          if (idleCounter > 0 && !isDrained(ghRunnersFiltered)) {
             idleCounter--;
             logger.info(`Runner '${ec2Runner.instanceId}' will be kept idle.`);
           } else {
             logger.info(`Runner '${ec2Runner.instanceId}' will be removed if not busy.`);
             removalCandidates.push({
               ec2Runner,
-              ghRunners: ghRunnersFiltered.map((runner) => ({ id: runner.id, customLabels: customLabelsOf(runner) })),
+              ghRunners: ghRunnersFiltered.map((runner) => ({
+                id: runner.id,
+                customLabels: labelsOf(runner, 'custom'),
+                readOnlyLabels: labelsOf(runner, 'read-only'),
+              })),
             });
           }
         }
@@ -494,8 +549,9 @@ function filterRunners(ec2runners: RunnerList[]): RunnerInfo[] {
   return ec2runners.filter((ec2Runner) => ec2Runner.type && !ec2Runner.orphan) as RunnerInfo[];
 }
 
-export async function scaleDown(): Promise<void> {
+export async function scaleDown(remainingTimeInMillis?: () => number): Promise<void> {
   githubCache.reset();
+  getRemainingTimeInMillis = remainingTimeInMillis;
   const environment = process.env.ENVIRONMENT;
   const scaleDownConfigs = JSON.parse(process.env.SCALE_DOWN_CONFIG) as [ScalingDownConfig];
 

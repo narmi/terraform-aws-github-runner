@@ -45,8 +45,19 @@ Deployment repos must pin an immutable `?ref=<tag>-narmi.N`, never a branch.
 - **Change:** a runner picked for removal has its custom labels removed first,
   so GitHub stops routing jobs to it. After `SCALE_DOWN_DRAIN_SECONDS`
   (default 10s, once per batch of 25 runners) its busy state is read again. It
-  is deleted and terminated only if still idle; if it picked up a job, its
-  labels are restored and it is left to finish.
+  is deleted and terminated only if still idle; if it picked up a job, or the
+  removal is aborted, its labels are restored. A runner GitHub lists with no
+  labels (drained, restore failed) is never kept as `idle_config` capacity, so
+  the next run removes it. A runner already gone from GitHub (404 on delete)
+  counts as de-registered. No new batch starts when the invocation has less
+  than the drain wait + 20s left (`scaleDown` takes the Lambda's remaining
+  time), so a short timeout such as upstream's 60s default defers runners to
+  the next run instead of stranding them.
+- **Limit:** read-only labels (`self-hosted`, OS, architecture) can't be
+  removed, so the race stays open for jobs that ask only for those. It is
+  closed only for runners registered with `runner_disable_default_labels = true`,
+  which every Narmi pool sets. Scale-down logs a warning for runners that keep
+  read-only labels.
 - **Why:** upstream reads `busy`, then deletes at once. GitHub can hand a
   queued job to an idle runner in between; the runner has not acquired it, so
   it still reads idle, the delete wins, and GitHub fails the job with "The job
