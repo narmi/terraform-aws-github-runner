@@ -178,7 +178,24 @@ export function validateSsmParameterStoreTags(tagsJson: string): { Key: string; 
   }
 }
 
+// [narmi] A registration token can register any number of runners until it expires, an hour after
+// it is created. Reuse it across invocations of a warm Lambda instead of requesting one per launch.
+// The margin leaves a new instance time to boot and register before the token expires.
+const REGISTRATION_TOKEN_EXPIRY_MARGIN_MS = 15 * 60 * 1000;
+const registrationTokenCache = new Map<string, { token: string; expiresAt: number }>();
+
+export function resetRegistrationTokenCache(): void {
+  registrationTokenCache.clear();
+}
+
 async function getGithubRunnerRegistrationToken(githubRunnerConfig: CreateGitHubRunnerConfig, ghClient: Octokit) {
+  const cacheKey = `${githubRunnerConfig.ghesBaseUrl}|${githubRunnerConfig.runnerType}|${githubRunnerConfig.runnerOwner}`;
+  const cached = registrationTokenCache.get(cacheKey);
+  if (cached && cached.expiresAt - Date.now() > REGISTRATION_TOKEN_EXPIRY_MARGIN_MS) {
+    logger.debug('Reusing the cached registration token.');
+    return cached.token;
+  }
+
   const registrationToken =
     githubRunnerConfig.runnerType === 'Org'
       ? await ghClient.actions.createRegistrationTokenForOrg({ org: githubRunnerConfig.runnerOwner })
@@ -187,7 +204,13 @@ async function getGithubRunnerRegistrationToken(githubRunnerConfig: CreateGitHub
           repo: githubRunnerConfig.runnerOwner.split('/')[1],
         });
 
-  return registrationToken.data.token;
+  const { token, expires_at: expiresAt } = registrationToken.data;
+  const expiresAtMs = Date.parse(expiresAt);
+  if (!Number.isNaN(expiresAtMs)) {
+    registrationTokenCache.set(cacheKey, { token, expiresAt: expiresAtMs });
+  }
+
+  return token;
 }
 
 function removeTokenFromLogging(config: string[]): string[] {

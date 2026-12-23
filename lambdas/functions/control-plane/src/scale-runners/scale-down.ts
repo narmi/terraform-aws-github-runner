@@ -244,6 +244,11 @@ async function evaluateAndRemoveRunners(
           if (idleCounter > 0) {
             idleCounter--;
             logger.info(`Runner '${ec2Runner.instanceId}' will be kept idle.`);
+          } else if (ghRunnersFiltered.some((runner: { busy: boolean }) => runner.busy)) {
+            // [narmi] The runner list was read at the start of this run. A runner it shows as busy
+            // would only fail the check in removeRunner, so do not spend a request on it. The next
+            // run looks again. Idle runners are still re-checked just before they are deleted.
+            logger.info(`Runner '${ec2Runner.instanceId}' is busy according to the runner list, skipping.`);
           } else {
             logger.info(`Terminating all non busy runners.`);
             await removeRunner(
