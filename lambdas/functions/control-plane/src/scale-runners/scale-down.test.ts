@@ -391,8 +391,7 @@ describe('Scale down runners', () => {
             },
           ]);
           mockAwsRunners(runners);
-          let checks = 0;
-          getRunner().mockImplementation(() => ({ data: { busy: checks++ > 0 } }));
+          getRunner().mockImplementation(() => ({ data: { busy: removeLabels().mock.calls.length > 0 } }));
 
           await scaleDown();
 
@@ -405,16 +404,34 @@ describe('Scale down runners', () => {
           checkNonTerminated(runners);
         });
 
-        it('Should not drain a busy runner.', async () => {
+        it('Should read the busy state once per runner, after draining it.', async () => {
           const runners = [
-            createRunnerTestData('busy-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, false),
+            createRunnerTestData('idle-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, true),
           ];
           mockGitHubRunners(runners);
           mockAwsRunners(runners);
 
           await scaleDown();
 
-          expect(removeLabels()).not.toHaveBeenCalled();
+          expect(getRunner()).toHaveBeenCalledTimes(1);
+          expect(removeLabels().mock.invocationCallOrder[0]).toBeLessThan(getRunner().mock.invocationCallOrder[0]);
+          checkTerminated(runners);
+        });
+
+        it('Should keep a runner that took a job after the list was read and restore its labels.', async () => {
+          const runners = [
+            createRunnerTestData('busy-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, false),
+          ];
+          mockGitHubRunnersWithLabels(runners, ['linux-x64-spot']);
+          mockAwsRunners(runners);
+          getRunner().mockImplementation(() => ({ data: { busy: true } }));
+
+          await scaleDown();
+
+          expect(deleteRunner()).not.toHaveBeenCalled();
+          expect(setLabels()).toHaveBeenCalledWith(
+            expect.objectContaining({ runner_id: runners[0].instanceId, labels: ['linux-x64-spot'] }),
+          );
           checkNonTerminated(runners);
         });
 

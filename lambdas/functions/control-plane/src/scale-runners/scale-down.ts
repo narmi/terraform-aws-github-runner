@@ -312,11 +312,10 @@ async function drainRunner(candidate: RemovalCandidate): Promise<RemovalCandidat
       return null;
     }
 
+    // No busy read here: the runner list showed it idle, and one that took a job
+    // since then is caught by the read after the drain wait and gets its labels
+    // back. Losing its labels does not affect a job that is already running.
     const client = await getOrCreateOctokit(ec2Runner);
-    if (await anyGitHubRunnerBusy(client, ec2Runner, ghRunners)) {
-      logger.info(`Runner '${ec2Runner.instanceId}' cannot be de-registered, because it is still busy.`);
-      return null;
-    }
 
     const readOnlyLabels = [...new Set(ghRunners.flatMap((ghRunner) => ghRunner.readOnlyLabels))];
     if (readOnlyLabels.length > 0) {

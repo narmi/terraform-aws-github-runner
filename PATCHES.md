@@ -67,7 +67,7 @@ Deployment repos must pin an immutable `?ref=<tag>-narmi.N`, never a branch.
 - **Files:** `lambdas/functions/control-plane/src/scale-runners/scale-down.ts` (+ tests)
 - **Change:** a runner picked for removal has its custom labels removed first,
   so GitHub stops routing jobs to it. After `SCALE_DOWN_DRAIN_SECONDS`
-  (default 7s, once per batch of 25 runners) its busy state is read again. If
+  (default 7s, once per batch of 25 runners) its busy state is read. If
   it is still idle, the instance is terminated and then its GitHub
   registration is deleted; if it picked up a job, or the removal is aborted
   before termination, its labels are restored. Terminating first stops the
@@ -93,8 +93,8 @@ Deployment repos must pin an immutable `?ref=<tag>-narmi.N`, never a branch.
   just before termination is the guard: a job could only be lost if it was
   assigned before the labels came off, the runner took more than 7s to pick it
   up, and it landed in the moment between the re-read and the terminate call.
-- **Cost:** each removed runner costs one more write (label removal) and one
-  more read. Writes are serialized at 1/s, so clearing 140 idle runners takes
+- **Cost:** each removed runner costs one more write (label removal). The busy
+  read moves from before the drain to after it, so there is still one per runner. Writes are serialized at 1/s, so clearing 140 idle runners takes
   about 6 minutes instead of about 2.5; with our 540s timeout and a 5-minute
   schedule, a burst spans two runs. Modelled on the 2026-12-18 peak hour, a
   reaped runner lives about 36s longer than upstream (53s with a 10s wait and
