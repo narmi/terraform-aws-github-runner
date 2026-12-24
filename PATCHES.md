@@ -89,12 +89,17 @@ Deployment repos must pin an immutable `?ref=<tag>-narmi.N`, never a branch.
   started its job at most 6s after GitHub assigned it, 4s or less for 99.9%.
 - **Safety trade-off:** upstream deleted the registration first, and GitHub
   refuses to delete a runner that is running a job, so a runner that picked one
-  up after the busy check survived. With termination first, the busy re-read
-  just before termination is the guard: a job could only be lost if it was
-  assigned before the labels came off, the runner took more than 7s to pick it
-  up, and it landed in the moment between the re-read and the terminate call.
+  up after the busy check survived. With termination first, the busy read just
+  before termination is the guard, and it is best effort. A job can still be
+  lost if it was assigned before the labels came off and the runner took more
+  than 7s to pick it up, or if GitHub wrongly reports a runner that is running
+  a job as idle. The second case was
+  [reported upstream](https://github.com/github-aws-runners/terraform-aws-github-runner/issues/5085#issuecomment-5439185376):
+  4.5 minutes into a job, GitHub returned `busy: false` and then accepted the
+  delete. Upstream's order does not protect against it either.
 - **Cost:** each removed runner costs one more write (label removal). The busy
-  read moves from before the drain to after it, so there is still one per runner. Writes are serialized at 1/s, so clearing 140 idle runners takes
+  read moves from before the drain to after it, so there is still one per
+  runner. Writes are serialized at 1/s, so clearing 140 idle runners takes
   about 6 minutes instead of about 2.5; with our 540s timeout and a 5-minute
   schedule, a burst spans two runs. Modelled on the 2026-12-18 peak hour, a
   reaped runner lives about 36s longer than upstream (53s with a 10s wait and

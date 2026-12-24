@@ -186,6 +186,10 @@ async function deleteGitHubRunner(
 // started a job at most 6 seconds after GitHub assigned it, 4 seconds or less
 // for 99.9% of them.
 //
+// The busy read after the wait is best effort. GitHub has been seen reporting a
+// runner as idle, and accepting its delete, 4.5 minutes into a job (upstream
+// issue #5085). Neither the drain nor the wait helps when that happens.
+//
 // A runner that is still idle is terminated before its GitHub registration is
 // deleted. It has no labels, so no job can reach it in between, and the
 // instance stops without waiting behind the throttled delete calls. If the
