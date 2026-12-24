@@ -22,6 +22,10 @@ const mockOctokit = {
     deleteSelfHostedRunnerFromRepo: vi.fn(),
     getSelfHostedRunnerForOrg: vi.fn(),
     getSelfHostedRunnerForRepo: vi.fn(),
+    removeAllCustomLabelsFromSelfHostedRunnerForOrg: vi.fn(),
+    removeAllCustomLabelsFromSelfHostedRunnerForRepo: vi.fn(),
+    setCustomLabelsForSelfHostedRunnerForOrg: vi.fn(),
+    setCustomLabelsForSelfHostedRunnerForRepo: vi.fn(),
   },
   paginate: vi.fn(),
 };
@@ -102,6 +106,7 @@ describe('Scale down runners', () => {
     process.env.ENVIRONMENT = ENVIRONMENT;
     process.env.MINIMUM_RUNNING_TIME_IN_MINUTES = MINIMUM_TIME_RUNNING_IN_MINUTES.toString();
     process.env.RUNNER_BOOT_TIME_IN_MINUTES = MINIMUM_BOOT_TIME.toString();
+    process.env.SCALE_DOWN_DRAIN_SECONDS = '0';
 
     nock.disableNetConnect();
     vi.clearAllMocks();
@@ -120,6 +125,16 @@ describe('Scale down runners', () => {
     }));
 
     mockOctokit.paginate.mockResolvedValue([]);
+    // clearAllMocks keeps implementations, so tests that override these must not leak.
+    for (const fn of [
+      mockOctokit.actions.removeAllCustomLabelsFromSelfHostedRunnerForOrg,
+      mockOctokit.actions.removeAllCustomLabelsFromSelfHostedRunnerForRepo,
+      mockOctokit.actions.setCustomLabelsForSelfHostedRunnerForOrg,
+      mockOctokit.actions.setCustomLabelsForSelfHostedRunnerForRepo,
+    ]) {
+      fn.mockReset();
+      fn.mockResolvedValue({ status: 200 });
+    }
     mockOctokit.actions.deleteSelfHostedRunnerFromRepo.mockImplementation((repo) => {
       // check if repo.runner_id contains the word "busy". If yes, throw an error else return 204
       if (repo.runner_id.includes('busy')) {
@@ -329,6 +344,297 @@ describe('Scale down runners', () => {
         expect(terminateRunner).not.toHaveBeenCalledWith(orphanRunner.instanceId);
       });
 
+      describe('Drain before delete', () => {
+        const removeLabels = () =>
+          type === 'Org'
+            ? mockOctokit.actions.removeAllCustomLabelsFromSelfHostedRunnerForOrg
+            : mockOctokit.actions.removeAllCustomLabelsFromSelfHostedRunnerForRepo;
+        const setLabels = () =>
+          type === 'Org'
+            ? mockOctokit.actions.setCustomLabelsForSelfHostedRunnerForOrg
+            : mockOctokit.actions.setCustomLabelsForSelfHostedRunnerForRepo;
+        const deleteRunner = () =>
+          type === 'Org'
+            ? mockOctokit.actions.deleteSelfHostedRunnerFromOrg
+            : mockOctokit.actions.deleteSelfHostedRunnerFromRepo;
+        const getRunner = () =>
+          type === 'Org'
+            ? mockOctokit.actions.getSelfHostedRunnerForOrg
+            : mockOctokit.actions.getSelfHostedRunnerForRepo;
+
+        it('Should remove the runner labels before de-registering it.', async () => {
+          const runners = [
+            createRunnerTestData('idle-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, true),
+          ];
+          mockGitHubRunners(runners);
+          mockAwsRunners(runners);
+
+          await scaleDown();
+
+          expect(removeLabels()).toHaveBeenCalledWith(expect.objectContaining({ runner_id: runners[0].instanceId }));
+          expect(removeLabels().mock.invocationCallOrder[0]).toBeLessThan(deleteRunner().mock.invocationCallOrder[0]);
+          checkTerminated(runners);
+        });
+
+        it('Should keep a runner that picks up a job while draining and restore its labels.', async () => {
+          const runners = [
+            createRunnerTestData('idle-then-busy', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, false),
+          ];
+          mockOctokit.paginate.mockResolvedValue([
+            {
+              id: runners[0].instanceId,
+              name: runners[0].instanceId,
+              labels: [
+                { name: 'self-hosted', type: 'read-only' },
+                { name: 'linux-x64-spot', type: 'custom' },
+              ],
+            },
+          ]);
+          mockAwsRunners(runners);
+          getRunner().mockImplementation(() => ({ data: { busy: removeLabels().mock.calls.length > 0 } }));
+
+          await scaleDown();
+
+          expect(removeLabels()).toHaveBeenCalled();
+          expect(deleteRunner()).not.toHaveBeenCalled();
+          expect(setLabels()).toHaveBeenCalledWith(
+            expect.objectContaining({ runner_id: runners[0].instanceId, labels: ['linux-x64-spot'] }),
+          );
+          checkTerminated(runners);
+          checkNonTerminated(runners);
+        });
+
+        it('Should read the busy state once per runner, after draining it.', async () => {
+          const runners = [
+            createRunnerTestData('idle-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, true),
+          ];
+          mockGitHubRunners(runners);
+          mockAwsRunners(runners);
+
+          await scaleDown();
+
+          expect(getRunner()).toHaveBeenCalledTimes(1);
+          expect(removeLabels().mock.invocationCallOrder[0]).toBeLessThan(getRunner().mock.invocationCallOrder[0]);
+          checkTerminated(runners);
+        });
+
+        it('Should keep a runner that took a job after the list was read and restore its labels.', async () => {
+          const runners = [
+            createRunnerTestData('busy-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, false),
+          ];
+          mockGitHubRunnersWithLabels(runners, ['linux-x64-spot']);
+          mockAwsRunners(runners);
+          getRunner().mockImplementation(() => ({ data: { busy: true } }));
+
+          await scaleDown();
+
+          expect(deleteRunner()).not.toHaveBeenCalled();
+          expect(setLabels()).toHaveBeenCalledWith(
+            expect.objectContaining({ runner_id: runners[0].instanceId, labels: ['linux-x64-spot'] }),
+          );
+          checkNonTerminated(runners);
+        });
+
+        it('Should not remove a runner when draining fails.', async () => {
+          const runners = [
+            createRunnerTestData('idle-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, false),
+          ];
+          mockGitHubRunners(runners);
+          mockAwsRunners(runners);
+          removeLabels().mockRejectedValue(
+            new RequestError('Server Error', 502, {
+              request: { method: 'DELETE', url: 'https://api.github.com/test', headers: {} },
+            }),
+          );
+
+          await expect(scaleDown()).resolves.not.toThrow();
+
+          expect(deleteRunner()).not.toHaveBeenCalled();
+          checkTerminated(runners);
+          checkNonTerminated(runners);
+        });
+
+        it('Should terminate a runner that is already gone from GitHub.', async () => {
+          const runners = [
+            createRunnerTestData('gone-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, true),
+          ];
+          mockGitHubRunners(runners);
+          mockAwsRunners(runners);
+          const notFound = new RequestError('Not Found', 404, {
+            request: { method: 'GET', url: 'https://api.github.com/test', headers: {} },
+          });
+          getRunner().mockRejectedValue(notFound);
+          removeLabels().mockRejectedValue(notFound);
+          deleteRunner().mockRejectedValue(notFound);
+
+          await scaleDown();
+
+          checkTerminated(runners);
+        });
+
+        it('Should keep the instance terminated when de-registration fails afterwards.', async () => {
+          const runners = [
+            createRunnerTestData('idle-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, true),
+          ];
+          mockGitHubRunnersWithLabels(runners, ['linux-x64-spot']);
+          mockAwsRunners(runners);
+          deleteRunner().mockImplementation(() => ({ status: 500 }));
+
+          await scaleDown();
+
+          checkTerminated(runners);
+          expect(setLabels()).not.toHaveBeenCalled();
+        });
+
+        it('Should terminate the instance before de-registering it.', async () => {
+          const runners = [
+            createRunnerTestData('idle-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, true),
+          ];
+          mockGitHubRunners(runners);
+          mockAwsRunners(runners);
+
+          await scaleDown();
+
+          expect(vi.mocked(terminateRunner).mock.invocationCallOrder[0]).toBeLessThan(
+            deleteRunner().mock.invocationCallOrder[0],
+          );
+          checkTerminated(runners);
+        });
+
+        it('Should restore the labels and not de-register when termination fails.', async () => {
+          const runners = [
+            createRunnerTestData('idle-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, false),
+          ];
+          mockGitHubRunnersWithLabels(runners, ['linux-x64-spot']);
+          mockAwsRunners(runners);
+          vi.mocked(terminateRunner).mockRejectedValueOnce(new Error('EC2 unavailable'));
+
+          await scaleDown();
+
+          expect(deleteRunner()).not.toHaveBeenCalled();
+          expect(setLabels()).toHaveBeenCalledWith(
+            expect.objectContaining({ runner_id: runners[0].instanceId, labels: ['linux-x64-spot'] }),
+          );
+        });
+
+        it('Should skip a runner the runner list shows as busy without reading it again.', async () => {
+          const runners = [
+            createRunnerTestData('idle-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, false),
+          ];
+          mockOctokit.paginate.mockResolvedValue([
+            {
+              id: runners[0].instanceId,
+              name: runners[0].instanceId,
+              busy: true,
+              labels: [{ name: 'linux-x64-spot', type: 'custom' }],
+            },
+          ]);
+          mockAwsRunners(runners);
+
+          await scaleDown();
+
+          expect(getRunner()).not.toHaveBeenCalled();
+          expect(removeLabels()).not.toHaveBeenCalled();
+          checkNonTerminated(runners);
+        });
+
+        it('Should not keep a drained runner as idle capacity.', async () => {
+          process.env.SCALE_DOWN_CONFIG = JSON.stringify([
+            { idleCount: 1, cron: '* * * * * *', timeZone: 'Europe/Amsterdam', evictionStrategy: 'oldest_first' },
+          ]);
+          const runners = [
+            createRunnerTestData('drained-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, true),
+          ];
+          mockGitHubRunnersWithLabels(runners, []);
+          mockAwsRunners(runners);
+
+          await scaleDown();
+
+          checkTerminated(runners);
+        });
+
+        it('Should leave runners for the next run when the invocation is nearly out of time.', async () => {
+          const runners = [
+            createRunnerTestData('idle-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, false),
+          ];
+          mockGitHubRunners(runners);
+          mockAwsRunners(runners);
+
+          await scaleDown(() => 5_000);
+
+          expect(removeLabels()).not.toHaveBeenCalled();
+          checkNonTerminated(runners);
+        });
+
+        it('Should only start as many runners as fit in the remaining time.', async () => {
+          const runners = [
+            createRunnerTestData('idle-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, false),
+            createRunnerTestData('idle-2', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 2, true, false, false),
+          ];
+          mockGitHubRunners(runners);
+          mockAwsRunners(runners);
+          // Two writes (1s apart) + 15s headroom fit one runner, not two; then time runs out.
+          const remaining = vi.fn().mockReturnValueOnce(17_000).mockReturnValue(0);
+
+          await scaleDown(remaining);
+
+          expect(removeLabels()).toHaveBeenCalledTimes(1);
+          expect(terminateRunner).toHaveBeenCalledTimes(1);
+        });
+
+        it('Should restore labels when only some registrations of an instance drain.', async () => {
+          const runners = [
+            createRunnerTestData('two-regs', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, false),
+          ];
+          const instanceId = runners[0].instanceId;
+          mockOctokit.paginate.mockResolvedValue(
+            ['a', 'b'].map((prefix) => ({
+              id: `${prefix}-${instanceId}`,
+              name: `${prefix}-${instanceId}`,
+              labels: [{ name: 'linux-x64-spot', type: 'custom' }],
+            })),
+          );
+          mockAwsRunners(runners);
+          removeLabels().mockImplementation(async ({ runner_id }) => {
+            if (String(runner_id).startsWith('a-')) {
+              throw new RequestError('Server Error', 502, {
+                request: { method: 'DELETE', url: 'https://api.github.com/test', headers: {} },
+              });
+            }
+            return { status: 200 };
+          });
+
+          await scaleDown();
+
+          expect(setLabels()).toHaveBeenCalledWith(
+            expect.objectContaining({ runner_id: `b-${instanceId}`, labels: ['linux-x64-spot'] }),
+          );
+          expect(deleteRunner()).not.toHaveBeenCalled();
+          checkNonTerminated(runners);
+        });
+
+        it('Should wait the drain period before removing drained runners.', async () => {
+          delete process.env.SCALE_DOWN_DRAIN_SECONDS;
+          const runners = [
+            createRunnerTestData('idle-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, true),
+          ];
+          mockGitHubRunners(runners);
+          mockAwsRunners(runners);
+          vi.useFakeTimers({ toFake: ['setTimeout'] });
+          try {
+            const done = scaleDown();
+            await vi.advanceTimersByTimeAsync(6_000);
+            expect(removeLabels()).toHaveBeenCalled();
+            expect(terminateRunner).not.toHaveBeenCalled();
+            await vi.advanceTimersByTimeAsync(1_000);
+            await done;
+            checkTerminated(runners);
+          } finally {
+            vi.useRealTimers();
+          }
+        });
+      });
+
       it('Should not re-check a runner that the runner list shows as busy.', async () => {
         const runners = [
           createRunnerTestData('listed-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, false),
@@ -371,7 +677,9 @@ describe('Scale down runners', () => {
         checkNonTerminated(runners);
       });
 
-      it(`Should not terminate a runner that became busy just before deregister runner.`, async () => {
+      // [narmi] The runner is drained and read idle right before termination, so a
+      // failed de-registration no longer keeps the instance: it is terminated first.
+      it(`Should terminate a drained runner even if de-registration then fails.`, async () => {
         // setup
         const runners = [
           createRunnerTestData(
@@ -380,7 +688,7 @@ describe('Scale down runners', () => {
             MINIMUM_TIME_RUNNING_IN_MINUTES + 1,
             true,
             false,
-            false,
+            true,
           ),
         ];
 
@@ -657,9 +965,10 @@ describe('Scale down runners', () => {
         });
       });
 
-      it(`Should not terminate instance in case de-register fails.`, async () => {
+      // [narmi] Terminated before de-registration; see the drain tests.
+      it(`Should terminate instance even if de-register fails.`, async () => {
         // setup
-        const runners = [createRunnerTestData('idle-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, false)];
+        const runners = [createRunnerTestData('idle-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, true)];
 
         mockOctokit.actions.deleteSelfHostedRunnerFromOrg.mockImplementation(() => {
           return { status: 500 };
@@ -697,8 +1006,9 @@ describe('Scale down runners', () => {
         await expect(scaleDown()).resolves.not.toThrow();
       });
 
-      it(`Should not terminate instance when de-registration throws an error.`, async () => {
-        // setup - runner should NOT be terminated because de-registration fails
+      // [narmi] Terminated before de-registration; see the drain tests.
+      it(`Should terminate instance even when de-registration throws an error.`, async () => {
+        // setup - the instance is terminated before de-registration is attempted
         const runners = [createRunnerTestData('idle-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, false)];
 
         const error502 = new RequestError('Server Error', 502, {
@@ -722,8 +1032,8 @@ describe('Scale down runners', () => {
         // act
         await expect(scaleDown()).resolves.not.toThrow();
 
-        // assert - should NOT terminate since de-registration failed
-        expect(terminateRunner).not.toHaveBeenCalled();
+        // assert - terminated, and de-registration was attempted after it
+        expect(terminateRunner).toHaveBeenCalledWith(runners[0].instanceId);
       });
 
       const evictionStrategies = ['oldest_first', 'newest_first'];
@@ -901,6 +1211,18 @@ function mockGitHubRunners(runners: RunnerTestItem[]) {
           name: r.instanceId,
         };
       }),
+  );
+}
+
+function mockGitHubRunnersWithLabels(runners: RunnerTestItem[], customLabels: string[]) {
+  mockOctokit.paginate.mockResolvedValue(
+    runners
+      .filter((r) => r.registered)
+      .map((r) => ({
+        id: r.instanceId,
+        name: r.instanceId,
+        labels: customLabels.map((name) => ({ name, type: 'custom' })),
+      })),
   );
 }
 
