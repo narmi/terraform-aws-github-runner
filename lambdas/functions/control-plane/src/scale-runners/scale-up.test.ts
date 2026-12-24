@@ -143,6 +143,7 @@ beforeEach(() => {
   nock.disableNetConnect();
   vi.resetModules();
   vi.clearAllMocks();
+  scaleUpModule.resetRegistrationTokenCache();
   setDefaults();
 
   mockEC2Client.reset();
@@ -282,6 +283,41 @@ describe('scaleUp with GHES', () => {
         org: TEST_DATA_SINGLE.repositoryOwner,
       });
       expect(mockOctokit.actions.createRegistrationTokenForRepo).not.toBeCalled();
+    });
+
+    describe('registration token reuse', () => {
+      const tokenExpiringIn = (minutes: number, token: string) => ({
+        data: { token, expires_at: new Date(Date.now() + minutes * 60 * 1000).toISOString() },
+      });
+
+      beforeEach(() => {
+        process.env.ENABLE_EPHEMERAL_RUNNERS = 'false';
+      });
+
+      it('reuses a token for the same owner across invocations', async () => {
+        mockOctokit.actions.createRegistrationTokenForOrg.mockResolvedValue(tokenExpiringIn(60, 'reused-token'));
+        await scaleUpModule.scaleUp(TEST_DATA);
+        await scaleUpModule.scaleUp(TEST_DATA);
+        expect(createRunner).toHaveBeenCalledTimes(2);
+        expect(mockOctokit.actions.createRegistrationTokenForOrg).toHaveBeenCalledTimes(1);
+        const configs = mockSSMClient.commandCalls(PutParameterCommand).map((c) => c.args[0].input.Value);
+        expect(configs).toHaveLength(2);
+        configs.forEach((config) => expect(config).toContain('--token reused-token'));
+      });
+
+      it('requests a new token when the cached one is about to expire', async () => {
+        mockOctokit.actions.createRegistrationTokenForOrg.mockResolvedValue(tokenExpiringIn(14, 'old-token'));
+        await scaleUpModule.scaleUp(TEST_DATA);
+        await scaleUpModule.scaleUp(TEST_DATA);
+        expect(mockOctokit.actions.createRegistrationTokenForOrg).toHaveBeenCalledTimes(2);
+      });
+
+      it('does not share a token between owners', async () => {
+        mockOctokit.actions.createRegistrationTokenForOrg.mockResolvedValue(tokenExpiringIn(60, 'a-token'));
+        await scaleUpModule.scaleUp(TEST_DATA);
+        await scaleUpModule.scaleUp([{ ...TEST_DATA_SINGLE, repositoryOwner: 'SomeoneElse' }]);
+        expect(mockOctokit.actions.createRegistrationTokenForOrg).toHaveBeenCalledTimes(2);
+      });
     });
 
     it('creates a runner with correct config', async () => {

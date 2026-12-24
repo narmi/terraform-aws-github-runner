@@ -39,7 +39,30 @@ Deployment repos must pin an immutable `?ref=<tag>-narmi.N`, never a branch.
   from the deployment repo instead.
 - **Upstream PR:** none filed yet.
 
-### 2. Scale-down drains a runner before deleting it
+### 2. Fewer GitHub API calls in scale-up and scale-down
+
+- **Files:** `scale-up.ts` and `scale-down.ts` in
+  `lambdas/functions/control-plane/src/scale-runners/` (+ tests)
+- **Change:**
+  - Scale-up reuses an organization or repository registration token across
+    invocations of a warm Lambda until 15 minutes before it expires. Upstream
+    requests one for every group of runners it launches. Ephemeral runners with
+    JIT config do not use these tokens and are unaffected.
+  - Scale-down skips runners that the runner list, read at the start of the
+    same run, already shows as busy. Upstream asks GitHub about each one again.
+    Idle runners are still re-checked just before they are deleted. A skipped
+    busy runner still counts towards `idle_config`, as before.
+- **Why:** all pools share one GitHub App and its hourly request limit. When
+  the limit runs out, queued jobs wait for the next reset.
+- **Trade-off:** a runner that goes idle during a scale-down run is looked at
+  in the next run instead.
+- **Deploy note:** this is a Lambda patch, so deployments cannot use the
+  upstream release zips; `runners.zip` must be built from this tag.
+- **Externalizable?** No. It changes Lambda code.
+- **Removal criteria:** remove each half if upstream does the same.
+- **Upstream PR:** none filed yet.
+
+### 3. Scale-down drains a runner before deleting it
 
 - **Files:** `lambdas/functions/control-plane/src/scale-runners/scale-down.ts` (+ tests)
 - **Change:** a runner picked for removal has its custom labels removed first,

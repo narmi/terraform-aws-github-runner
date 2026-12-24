@@ -618,6 +618,48 @@ describe('Scale down runners', () => {
         });
       });
 
+      it('Should not re-check a runner that the runner list shows as busy.', async () => {
+        const runners = [
+          createRunnerTestData('listed-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, false),
+          createRunnerTestData('idle-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 2, true, false, true),
+        ];
+        mockOctokit.paginate.mockResolvedValue(
+          runners.map((r) => ({ id: r.instanceId, name: r.instanceId, busy: r === runners[0] })),
+        );
+        mockAwsRunners(runners);
+
+        await scaleDown();
+
+        const getRunner =
+          type === 'Org'
+            ? mockOctokit.actions.getSelfHostedRunnerForOrg
+            : mockOctokit.actions.getSelfHostedRunnerForRepo;
+        expect(getRunner).not.toHaveBeenCalledWith(expect.objectContaining({ runner_id: runners[0].instanceId }));
+        // The idle runner is still re-checked before it is deleted.
+        expect(getRunner).toHaveBeenCalledWith(expect.objectContaining({ runner_id: runners[1].instanceId }));
+        checkTerminated(runners);
+        checkNonTerminated(runners);
+      });
+
+      it('Should count a listed busy runner towards the idle count, as before.', async () => {
+        process.env.SCALE_DOWN_CONFIG = JSON.stringify([
+          { idleCount: 1, cron: '* * * * * *', timeZone: 'Europe/Amsterdam', evictionStrategy: 'oldest_first' },
+        ]);
+        const runners = [
+          createRunnerTestData('listed-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, false),
+          createRunnerTestData('idle-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 5, true, false, true),
+        ];
+        mockOctokit.paginate.mockResolvedValue(
+          runners.map((r) => ({ id: r.instanceId, name: r.instanceId, busy: r === runners[0] })),
+        );
+        mockAwsRunners(runners);
+
+        await scaleDown();
+
+        checkTerminated(runners);
+        checkNonTerminated(runners);
+      });
+
       // [narmi] The runner is drained and read idle right before termination, so a
       // failed de-registration no longer keeps the instance: it is terminated first.
       it(`Should terminate a drained runner even if de-registration then fails.`, async () => {
